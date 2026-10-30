@@ -2,11 +2,6 @@
 #include "lexer.h"
 #include "ast.h"
 #include "parser.h"
-#include "exec.h"
-#include "builtin.h"
-#include "jobs.h"
-#include "signals.h"
-#include "line_edit.h"
 
 static char *read_all_stdin(void) {
     size_t cap = 1024;
@@ -39,15 +34,20 @@ static bool ends_with_backslash(const char *s) {
     return (slashes % 2) != 0;
 }
 
-static int run_string(const char *input, bool is_interactive) {
+static int process_string(const char *input, bool dump_tokens, bool dump_ast, bool is_interactive) {
     char *error_msg = NULL;
     TokenStream *tokens = lexer_tokenize(input, &error_msg);
     if (!tokens) {
         mysh_error(NULL, "%s", error_msg ? error_msg : "lexical error");
         if (error_msg) free(error_msg);
-        g_last_status = STATUS_SYNTAX_ERROR;
         if (!is_interactive) exit(STATUS_SYNTAX_ERROR);
         return STATUS_SYNTAX_ERROR;
+    }
+
+    if (dump_tokens) {
+        lexer_dump_tokens(tokens);
+        token_stream_free(tokens);
+        return 0;
     }
 
     AstNode *ast = parser_parse(tokens, &error_msg);
@@ -55,22 +55,22 @@ static int run_string(const char *input, bool is_interactive) {
         mysh_error(NULL, "%s", error_msg);
         free(error_msg);
         token_stream_free(tokens);
-        g_last_status = STATUS_SYNTAX_ERROR;
         if (!is_interactive) exit(STATUS_SYNTAX_ERROR);
         return STATUS_SYNTAX_ERROR;
     }
 
     if (!ast) {
         token_stream_free(tokens);
-        return g_last_status;
+        return 0;
     }
 
-    int ret = exec_node(ast);
-    g_last_status = ret;
+    if (dump_ast || is_interactive) {
+        ast_dump(ast);
+    }
 
     ast_free(ast);
     token_stream_free(tokens);
-    return ret;
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -94,112 +94,40 @@ int main(int argc, char **argv) {
         }
     }
 
-    // Handle --dump-tokens
-    if (dump_tokens) {
-        char *input = NULL;
-        if (command_str) {
-            input = safe_strdup(command_str);
-        } else {
-            input = read_all_stdin();
-        }
-
-        char *error_msg = NULL;
-        TokenStream *tokens = lexer_tokenize(input, &error_msg);
-        free(input);
-        if (!tokens) {
-            mysh_error(NULL, "%s", error_msg ? error_msg : "lexical error");
-            if (error_msg) free(error_msg);
-            return STATUS_SYNTAX_ERROR;
-        }
-        lexer_dump_tokens(tokens);
-        token_stream_free(tokens);
-        return 0;
-    }
-
-    // Handle --dump-ast
-    if (dump_ast) {
-        char *input = NULL;
-        if (command_str) {
-            input = safe_strdup(command_str);
-        } else {
-            input = read_all_stdin();
-        }
-
-        char *error_msg = NULL;
-        TokenStream *tokens = lexer_tokenize(input, &error_msg);
-        if (!tokens) {
-            mysh_error(NULL, "%s", error_msg ? error_msg : "lexical error");
-            if (error_msg) free(error_msg);
-            free(input);
-            return STATUS_SYNTAX_ERROR;
-        }
-
-        AstNode *ast = parser_parse(tokens, &error_msg);
-        free(input);
-        token_stream_free(tokens);
-        if (error_msg) {
-            mysh_error(NULL, "%s", error_msg);
-            free(error_msg);
-            return STATUS_SYNTAX_ERROR;
-        }
-
-        ast_dump(ast);
-        ast_free(ast);
-        return 0;
-    }
-
-    // Initialize job control & line editing
-    jobs_init();
-    line_edit_init();
-    atexit(line_edit_cleanup);
-
-    // If -c is given, execute non-interactively
+    // 1. If command is passed via -c
     if (command_str) {
-        g_is_interactive = false;
-        int status = run_string(command_str, false);
-        return status;
+        // If neither --dump-tokens nor --dump-ast is passed, default to --dump-ast for -c
+        bool d_ast = dump_ast || (!dump_tokens && !dump_ast);
+        return process_string(command_str, dump_tokens, d_ast, false);
     }
 
-    // Check whether standard input is connected to a terminal
+    // 2. Non-interactive stdin (e.g. piped input or redirected from file)
     if (!isatty(STDIN_FILENO)) {
-        g_is_interactive = false;
-        char *line = NULL;
-        size_t cap = 0;
-        ssize_t nread;
-        while ((nread = getline(&line, &cap, stdin)) != -1) {
-            if (nread > 0 && line[nread - 1] == '\n') {
-                line[nread - 1] = '\0';
-            }
-            run_string(line, false);
-        }
-        if (line) free(line);
-        return g_last_status;
+        char *input = read_all_stdin();
+        bool d_ast = dump_ast || (!dump_tokens && !dump_ast);
+        int ret = process_string(input, dump_tokens, d_ast, false);
+        free(input);
+        return ret;
     }
 
-    // Interactive mode
-    g_is_interactive = true;
-
-    // Ignore signals first so tcsetpgrp does not suspend the shell with SIGTTOU
-    signals_init_shell();
-
-    // Put shell into its own process group and make it foreground
-    g_shell_pgid = getpid();
-    setpgid(g_shell_pgid, g_shell_pgid);
-    tcsetpgrp(STDIN_FILENO, g_shell_pgid);
-    tcgetattr(STDIN_FILENO, &g_shell_tmodes);
+    // 3. Interactive REPL (reading line-by-line)
+    char *line = NULL;
+    size_t cap = 0;
+    int last_status = 0;
 
     while (1) {
-        jobs_notify_and_cleanup();
+        printf("mysh$ ");
+        fflush(stdout);
 
-        char *line = line_edit_read("mysh$ ");
-        if (!line) {
+        ssize_t nread = getline(&line, &cap, stdin);
+        if (nread == -1) {
             // EOF (Ctrl-D)
-            if (jobs_has_stopped()) {
-                fprintf(stderr, "mysh: there are stopped jobs.\n");
-                continue;
-            }
             printf("exit\n");
             break;
+        }
+
+        if (nread > 0 && line[nread - 1] == '\n') {
+            line[nread - 1] = '\0';
         }
 
         // Handle line continuations with secondary prompt '> '
@@ -207,8 +135,19 @@ int main(int argc, char **argv) {
             size_t llen = strlen(line);
             line[llen - 1] = '\0'; // strip trailing '\'
 
-            char *cont = line_edit_read("> ");
-            if (!cont) break;
+            printf("> ");
+            fflush(stdout);
+
+            char *cont = NULL;
+            size_t cont_cap = 0;
+            ssize_t cont_read = getline(&cont, &cont_cap, stdin);
+            if (cont_read == -1) {
+                if (cont) free(cont);
+                break;
+            }
+            if (cont_read > 0 && cont[cont_read - 1] == '\n') {
+                cont[cont_read - 1] = '\0';
+            }
 
             size_t new_len = strlen(line) + strlen(cont) + 1;
             line = safe_realloc(line, new_len);
@@ -217,10 +156,10 @@ int main(int argc, char **argv) {
         }
 
         if (*line) {
-            run_string(line, true);
+            last_status = process_string(line, dump_tokens, dump_ast, true);
         }
-        free(line);
     }
 
-    return g_last_status;
+    if (line) free(line);
+    return last_status;
 }

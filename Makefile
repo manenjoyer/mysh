@@ -6,12 +6,6 @@ SRCS = src/common.c \
        src/lexer.c \
        src/ast.c \
        src/parser.c \
-       src/redir.c \
-       src/jobs.c \
-       src/signals.c \
-       src/builtin.c \
-       src/exec.c \
-       src/line_edit.c \
        src/main.c
 
 OBJS = $(SRCS:.c=.o)

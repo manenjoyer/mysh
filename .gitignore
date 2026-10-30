@@ -1,0 +1,6 @@
+mysh
+mysh_debug
+*.o
+*.d
+*.log
+.vscode/

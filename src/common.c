@@ -40,20 +40,3 @@ void mysh_error(const char *cmd, const char *fmt, ...) {
     fprintf(stderr, "\n");
     va_end(ap);
 }
-
-void mysh_error_system(const char *cmd, const char *target) {
-    const char *err = strerror(errno);
-    if (target && *target) {
-        if (cmd && *cmd) {
-            fprintf(stderr, "mysh: %s: %s: %s\n", cmd, target, err);
-        } else {
-            fprintf(stderr, "mysh: %s: %s\n", target, err);
-        }
-    } else {
-        if (cmd && *cmd) {
-            fprintf(stderr, "mysh: %s: %s\n", cmd, err);
-        } else {
-            fprintf(stderr, "mysh: %s\n", err);
-        }
-    }
-}

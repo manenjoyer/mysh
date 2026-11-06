@@ -1,5 +1,6 @@
 mysh
 mysh_debug
+tests/bin/
 *.o
 *.d
 *.log

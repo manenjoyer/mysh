@@ -189,3 +189,76 @@ static void ast_dump_internal(const AstNode *node, int indent) {
 void ast_dump(const AstNode *node) {
     ast_dump_internal(node, 0);
 }
+
+static void strbuf_append(char **buf, size_t *len, size_t *cap, const char *s) {
+    if (!s) return;
+    size_t slen = strlen(s);
+    if (*len + slen + 1 > *cap) {
+        *cap = (*cap + slen + 1) * 2;
+        *buf = safe_realloc(*buf, *cap);
+    }
+    memcpy(*buf + *len, s, slen);
+    *len += slen;
+    (*buf)[*len] = '\0';
+}
+
+static void append_redirs_label(const Redirection *r, char **buf, size_t *len, size_t *cap) {
+    while (r) {
+        const char *op = " < ";
+        if (r->type == REDIR_OUTPUT) op = " > ";
+        else if (r->type == REDIR_APPEND) op = " >> ";
+        strbuf_append(buf, len, cap, op);
+        strbuf_append(buf, len, cap, r->filename ? r->filename : "");
+        r = r->next;
+    }
+}
+
+static void build_label(const AstNode *node, char **buf, size_t *len, size_t *cap) {
+    if (!node) return;
+    switch (node->type) {
+        case NODE_SIMPLE:
+            for (int i = 0; i < node->simple.argc; i++) {
+                if (i > 0) strbuf_append(buf, len, cap, " ");
+                strbuf_append(buf, len, cap, node->simple.argv[i]);
+            }
+            append_redirs_label(node->simple.redirs, buf, len, cap);
+            break;
+        case NODE_SUBSHELL:
+            strbuf_append(buf, len, cap, "( ");
+            build_label(node->subshell.subshell_list, buf, len, cap);
+            strbuf_append(buf, len, cap, " )");
+            append_redirs_label(node->subshell.redirs, buf, len, cap);
+            break;
+        case NODE_PIPELINE:
+            for (int i = 0; i < node->pipeline.count; i++) {
+                if (i > 0) strbuf_append(buf, len, cap, " | ");
+                build_label(node->pipeline.commands[i], buf, len, cap);
+            }
+            break;
+        case NODE_AND_OR:
+            build_label(node->and_or.left, buf, len, cap);
+            strbuf_append(buf, len, cap, node->and_or.type == AND_OR_AND ? " && " : " || ");
+            build_label(node->and_or.right, buf, len, cap);
+            break;
+        case NODE_LIST:
+            for (int i = 0; i < node->list.count; i++) {
+                if (i > 0) strbuf_append(buf, len, cap, " ");
+                build_label(node->list.items[i].node, buf, len, cap);
+                if (node->list.items[i].background) {
+                    strbuf_append(buf, len, cap, " &");
+                } else if (i + 1 < node->list.count) {
+                    strbuf_append(buf, len, cap, ";");
+                }
+            }
+            break;
+    }
+}
+
+char *ast_node_label(const AstNode *node) {
+    size_t cap = 64;
+    size_t len = 0;
+    char *buf = safe_malloc(cap);
+    buf[0] = '\0';
+    build_label(node, &buf, &len, &cap);
+    return buf;
+}

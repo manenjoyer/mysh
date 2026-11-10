@@ -85,5 +85,6 @@ void redirection_free(Redirection *redir);
 
 void ast_free(AstNode *node);
 void ast_dump(const AstNode *node);
+char *ast_node_label(const AstNode *node);
 
 #endif /* AST_H */

@@ -1,3 +1,7 @@
+/*
+ * lexer.c - Lexical analyzer implementation: tokenization, quoting,
+ * escaping, comments, and rejection of unsupported shell syntax.
+ */
 #include "lexer.h"
 
 typedef struct {
@@ -43,7 +47,13 @@ static bool is_metachar(char c) {
            c == '(' || c == ')' || c == '<' || c == '>';
 }
 
-static void token_stream_add(TokenStream *stream, TokenKind kind, char *value, size_t line) {
+static bool is_unsupported_unquoted(char c) {
+    return c == '$' || c == '`' || c == '*' || c == '?' ||
+           c == '[' || c == ']' || c == '{' || c == '}';
+}
+
+static void token_stream_add(TokenStream *stream, TokenKind kind, char *value,
+                             size_t line, bool plain) {
     if (stream->count + 1 >= stream->capacity) {
         stream->capacity = (stream->capacity == 0) ? 16 : stream->capacity * 2;
         stream->tokens = safe_realloc(stream->tokens, stream->capacity * sizeof(Token));
@@ -51,10 +61,21 @@ static void token_stream_add(TokenStream *stream, TokenKind kind, char *value, s
     stream->tokens[stream->count].kind = kind;
     stream->tokens[stream->count].value = value;
     stream->tokens[stream->count].line = line;
+    stream->tokens[stream->count].plain = plain;
     stream->count++;
 }
 
+static TokenStream *lex_fail(TokenStream *stream, char **error_msg, const char *msg) {
+    if (error_msg && !*error_msg) {
+        *error_msg = safe_strdup(msg);
+    }
+    token_stream_free(stream);
+    return NULL;
+}
+
 TokenStream *lexer_tokenize(const char *input, char **error_msg) {
+    if (error_msg) *error_msg = NULL;
+
     TokenStream *stream = safe_malloc(sizeof(TokenStream));
     stream->tokens = NULL;
     stream->count = 0;
@@ -62,7 +83,7 @@ TokenStream *lexer_tokenize(const char *input, char **error_msg) {
     stream->cursor = 0;
 
     if (!input) {
-        token_stream_add(stream, TOKEN_EOF, NULL, 1);
+        token_stream_add(stream, TOKEN_EOF, safe_strdup(""), 1, true);
         return stream;
     }
 
@@ -72,43 +93,42 @@ TokenStream *lexer_tokenize(const char *input, char **error_msg) {
     while (input[i] != '\0') {
         char c = input[i];
 
-        // Line continuation outside quotes: backslash followed by newline
+        /* Line continuation outside quotes: backslash followed by newline */
         if (c == '\\' && input[i + 1] == '\n') {
             i += 2;
             line++;
             continue;
         }
 
-        // Whitespace (spaces and tabs)
+        /* Whitespace (spaces and tabs) */
         if (c == ' ' || c == '\t') {
             i++;
             continue;
         }
 
-        // Comments: '#' at the start of a word
+        /* Comments: '#' at the start of a word */
         if (c == '#') {
-            // Skip until newline or EOF
             while (input[i] != '\0' && input[i] != '\n') {
                 i++;
             }
             continue;
         }
 
-        // Newline operator
+        /* Newline operator */
         if (c == '\n') {
-            token_stream_add(stream, TOKEN_NEWLINE, safe_strdup("\n"), line);
+            token_stream_add(stream, TOKEN_NEWLINE, safe_strdup("\n"), line, true);
             i++;
             line++;
             continue;
         }
 
-        // Operators with maximal munch
+        /* Operators with maximal munch; reject unsupported redirection forms */
         if (c == '|') {
             if (input[i + 1] == '|') {
-                token_stream_add(stream, TOKEN_OR_IF, safe_strdup("||"), line);
+                token_stream_add(stream, TOKEN_OR_IF, safe_strdup("||"), line, true);
                 i += 2;
             } else {
-                token_stream_add(stream, TOKEN_PIPE, safe_strdup("|"), line);
+                token_stream_add(stream, TOKEN_PIPE, safe_strdup("|"), line, true);
                 i++;
             }
             continue;
@@ -116,108 +136,113 @@ TokenStream *lexer_tokenize(const char *input, char **error_msg) {
 
         if (c == '&') {
             if (input[i + 1] == '&') {
-                token_stream_add(stream, TOKEN_AND_IF, safe_strdup("&&"), line);
+                token_stream_add(stream, TOKEN_AND_IF, safe_strdup("&&"), line, true);
                 i += 2;
+            } else if (input[i + 1] == '>') {
+                return lex_fail(stream, error_msg, "unsupported redirection '&>'");
             } else {
-                token_stream_add(stream, TOKEN_AND, safe_strdup("&"), line);
+                token_stream_add(stream, TOKEN_AND, safe_strdup("&"), line, true);
                 i++;
             }
             continue;
         }
 
         if (c == ';') {
-            token_stream_add(stream, TOKEN_SEMICOLON, safe_strdup(";"), line);
+            token_stream_add(stream, TOKEN_SEMICOLON, safe_strdup(";"), line, true);
             i++;
             continue;
         }
 
         if (c == '(') {
-            token_stream_add(stream, TOKEN_LPAREN, safe_strdup("("), line);
+            token_stream_add(stream, TOKEN_LPAREN, safe_strdup("("), line, true);
             i++;
             continue;
         }
 
         if (c == ')') {
-            token_stream_add(stream, TOKEN_RPAREN, safe_strdup(")"), line);
+            token_stream_add(stream, TOKEN_RPAREN, safe_strdup(")"), line, true);
             i++;
             continue;
         }
 
         if (c == '<') {
-            token_stream_add(stream, TOKEN_LESS, safe_strdup("<"), line);
+            char next = input[i + 1];
+            if (next == '<' || next == '>' || next == '&') {
+                return lex_fail(stream, error_msg, "unsupported redirection operator");
+            }
+            token_stream_add(stream, TOKEN_LESS, safe_strdup("<"), line, true);
             i++;
             continue;
         }
 
         if (c == '>') {
-            if (input[i + 1] == '>') {
-                token_stream_add(stream, TOKEN_D_GREATER, safe_strdup(">>"), line);
+            char next = input[i + 1];
+            if (next == '>') {
+                if (input[i + 2] == '>') {
+                    return lex_fail(stream, error_msg, "unsupported redirection operator");
+                }
+                token_stream_add(stream, TOKEN_D_GREATER, safe_strdup(">>"), line, true);
                 i += 2;
+            } else if (next == '|' || next == '&') {
+                return lex_fail(stream, error_msg, "unsupported redirection operator");
             } else {
-                token_stream_add(stream, TOKEN_GREATER, safe_strdup(">"), line);
+                token_stream_add(stream, TOKEN_GREATER, safe_strdup(">"), line, true);
                 i++;
             }
             continue;
         }
 
-        // Otherwise, it must be a WORD
+        /* WORD token */
         DynString word;
         dynstring_init(&word);
         bool has_chars = false;
+        bool plain = true;
+        bool all_digits = true;
         size_t start_line = line;
 
         while (input[i] != '\0') {
             c = input[i];
 
             if (c == '\\') {
+                plain = false;
+                all_digits = false;
                 char next = input[i + 1];
                 if (next == '\n') {
-                    // Line continuation within word
                     i += 2;
                     line++;
                     continue;
                 } else if (next == '\0') {
-                    if (error_msg) {
-                        *error_msg = safe_strdup("syntax error: unexpected EOF after '\\'");
-                    }
                     dynstring_free(&word);
-                    token_stream_free(stream);
-                    return NULL;
+                    return lex_fail(stream, error_msg, "syntax error: unexpected EOF after '\\'");
                 } else {
                     dynstring_append_char(&word, next);
                     has_chars = true;
                     i += 2;
                 }
             } else if (c == '\'') {
-                // Single quotes: everything literal until closing quote
+                plain = false;
+                all_digits = false;
                 i++;
-                has_chars = true; // Even '' is a valid empty argument
+                has_chars = true;
                 while (input[i] != '\'') {
                     if (input[i] == '\0') {
-                        if (error_msg) {
-                            *error_msg = safe_strdup("syntax error: unclosed single quote");
-                        }
                         dynstring_free(&word);
-                        token_stream_free(stream);
-                        return NULL;
+                        return lex_fail(stream, error_msg, "syntax error: unclosed single quote");
                     }
                     if (input[i] == '\n') line++;
                     dynstring_append_char(&word, input[i]);
                     i++;
                 }
-                i++; // Skip closing quote
-            } else if (c == '"') {
-                // Double quotes
                 i++;
-                has_chars = true; // Even "" is a valid empty argument
+            } else if (c == '"') {
+                plain = false;
+                all_digits = false;
+                i++;
+                has_chars = true;
                 while (input[i] != '"') {
                     if (input[i] == '\0') {
-                        if (error_msg) {
-                            *error_msg = safe_strdup("syntax error: unclosed double quote");
-                        }
                         dynstring_free(&word);
-                        token_stream_free(stream);
-                        return NULL;
+                        return lex_fail(stream, error_msg, "syntax error: unclosed double quote");
                     }
                     if (input[i] == '\\') {
                         char next = input[i + 1];
@@ -231,7 +256,6 @@ TokenStream *lexer_tokenize(const char *input, char **error_msg) {
                                 i += 2;
                             }
                         } else {
-                            // In double quotes, backslash retains literal meaning before other characters
                             dynstring_append_char(&word, '\\');
                             i++;
                         }
@@ -241,11 +265,18 @@ TokenStream *lexer_tokenize(const char *input, char **error_msg) {
                         i++;
                     }
                 }
-                i++; // Skip closing quote
+                i++;
             } else if (is_metachar(c)) {
-                // Reached an unquoted metacharacter: end of this word
                 break;
             } else {
+                if (is_unsupported_unquoted(c) || (c == '~' && !has_chars)) {
+                    dynstring_free(&word);
+                    return lex_fail(stream, error_msg,
+                                    "unsupported expansion, globbing, or grouping syntax");
+                }
+                if (!isdigit((unsigned char)c)) {
+                    all_digits = false;
+                }
                 dynstring_append_char(&word, c);
                 has_chars = true;
                 i++;
@@ -253,22 +284,25 @@ TokenStream *lexer_tokenize(const char *input, char **error_msg) {
         }
 
         if (has_chars) {
-            token_stream_add(stream, TOKEN_WORD, dynstring_finish(&word), start_line);
+            if (all_digits && (input[i] == '<' || input[i] == '>')) {
+                dynstring_free(&word);
+                return lex_fail(stream, error_msg,
+                                "unsupported redirection with explicit file descriptor");
+            }
+            token_stream_add(stream, TOKEN_WORD, dynstring_finish(&word), start_line, plain);
         } else {
             dynstring_free(&word);
         }
     }
 
-    token_stream_add(stream, TOKEN_EOF, safe_strdup(""), line);
+    token_stream_add(stream, TOKEN_EOF, safe_strdup(""), line, true);
     return stream;
 }
 
 void token_stream_free(TokenStream *stream) {
     if (!stream) return;
     for (size_t i = 0; i < stream->count; i++) {
-        if (stream->tokens[i].value) {
-            free(stream->tokens[i].value);
-        }
+        free(stream->tokens[i].value);
     }
     free(stream->tokens);
     free(stream);
@@ -297,9 +331,7 @@ void lexer_dump_tokens(const TokenStream *stream) {
     if (!stream) return;
     for (size_t i = 0; i < stream->count; i++) {
         const Token *tok = &stream->tokens[i];
-        if (tok->kind == TOKEN_WORD) {
-            printf("%s: '%s'\n", token_kind_to_string(tok->kind), tok->value ? tok->value : "");
-        } else if (tok->kind == TOKEN_NEWLINE) {
+        if (tok->kind == TOKEN_NEWLINE) {
             printf("%s: '\\n'\n", token_kind_to_string(tok->kind));
         } else if (tok->kind == TOKEN_EOF) {
             printf("%s\n", token_kind_to_string(tok->kind));
@@ -330,10 +362,8 @@ bool token_stream_match(TokenStream *stream, TokenKind kind) {
 }
 
 bool token_stream_consume(TokenStream *stream, TokenKind kind, Token *out) {
-    if (token_stream_match(stream, kind)) {
-        Token *tok = token_stream_next(stream);
-        if (out) *out = *tok;
-        return true;
-    }
-    return false;
+    if (!token_stream_match(stream, kind)) return false;
+    Token *tok = token_stream_next(stream);
+    if (out) *out = *tok;
+    return true;
 }

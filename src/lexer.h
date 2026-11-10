@@ -1,3 +1,6 @@
+/*
+ * lexer.h - Lexical analyzer (tokenizer) for mysh.
+ */
 #ifndef LEXER_H
 #define LEXER_H
 
@@ -23,6 +26,7 @@ typedef struct Token {
     TokenKind kind;
     char *value;
     size_t line;
+    bool plain;        /* True if unquoted and unescaped word */
 } Token;
 
 typedef struct TokenStream {

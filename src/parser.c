@@ -53,6 +53,13 @@ static Redirection *parse_single_redirection(TokenStream *stream, char **error_m
     }
 
     token_stream_next(stream); // consume word
+    if (strncmp(target->value, "/dev/tcp/", 9) == 0 ||
+        strncmp(target->value, "/dev/udp/", 9) == 0) {
+        if (error_msg && !*error_msg) {
+            *error_msg = safe_strdup("network redirections are not supported");
+        }
+        return NULL;
+    }
     return redirection_create(type, target->value);
 }
 
@@ -77,6 +84,29 @@ static Redirection *parse_redirections(TokenStream *stream, char **error_msg) {
         }
     }
     return head;
+}
+
+static bool is_unsupported_keyword(const char *w) {
+    static const char *const keywords[] = {
+        "if", "then", "elif", "else", "fi",
+        "while", "until", "for", "do", "done",
+        "case", "esac", "function", "select",
+        "[[", "]]", NULL
+    };
+    for (size_t i = 0; keywords[i]; i++) {
+        if (strcmp(w, keywords[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool is_assignment_word(const char *w) {
+    const char *eq = strchr(w, '=');
+    if (!eq || eq == w) return false;
+    if (!(isalpha((unsigned char)w[0]) || w[0] == '_')) return false;
+    for (const char *p = w + 1; p < eq; p++) {
+        if (!(isalnum((unsigned char)*p) || *p == '_')) return false;
+    }
+    return true;
 }
 
 static AstNode *parse_simple(TokenStream *stream, char **error_msg) {
@@ -105,7 +135,30 @@ static AstNode *parse_simple(TokenStream *stream, char **error_msg) {
                 tail_redir = r;
             }
         } else if (token_stream_match(stream, TOKEN_WORD)) {
-            Token *tok = token_stream_next(stream);
+            Token *tok = token_stream_peek(stream);
+            if (argc == 0 && tok->plain) {
+                if (is_unsupported_keyword(tok->value)) {
+                    if (error_msg && !*error_msg) {
+                        char buf[128];
+                        snprintf(buf, sizeof(buf), "unsupported keyword '%s'", tok->value);
+                        *error_msg = safe_strdup(buf);
+                    }
+                    for (int i = 0; i < argc; i++) free(argv[i]);
+                    free(argv);
+                    redirection_free(head_redir);
+                    return NULL;
+                }
+                if (is_assignment_word(tok->value)) {
+                    if (error_msg && !*error_msg) {
+                        *error_msg = safe_strdup("variable assignments are not supported");
+                    }
+                    for (int i = 0; i < argc; i++) free(argv[i]);
+                    free(argv);
+                    redirection_free(head_redir);
+                    return NULL;
+                }
+            }
+            token_stream_next(stream);
             if ((size_t)argc + 2 > argv_cap) {
                 argv_cap *= 2;
                 argv = safe_realloc(argv, argv_cap * sizeof(char *));
@@ -253,9 +306,13 @@ static AstNode *parse_list(TokenStream *stream, char **error_msg) {
         }
 
         skip_newlines(stream);
-        while (token_stream_match(stream, TOKEN_SEMICOLON)) {
-            token_stream_next(stream);
-            skip_newlines(stream);
+        if (delim != TOKEN_NEWLINE &&
+            (token_stream_match(stream, TOKEN_SEMICOLON) ||
+             token_stream_match(stream, TOKEN_AND))) {
+            set_syntax_error(error_msg, token_stream_peek(stream));
+            for (int i = 0; i < count; i++) ast_free(items[i].node);
+            free(items);
+            return NULL;
         }
 
         if (token_stream_match(stream, TOKEN_EOF) || token_stream_match(stream, TOKEN_RPAREN)) {

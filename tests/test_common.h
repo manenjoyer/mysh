@@ -1,0 +1,22 @@
+#ifndef TEST_COMMON_H
+#define TEST_COMMON_H
+
+#include <sys/types.h>
+
+typedef struct {
+    char *out;
+    char *err;
+    int status;
+} Result;
+
+void close_extra_fds(void);
+void require(int condition, const char *message);
+void sleep_ms(long milliseconds);
+void write_all(int fd, const char *text);
+int wait_timeout(pid_t pid, int seconds);
+Result run_program(char *const argv[], const char *input, const char *cwd, int seconds);
+void result_free(Result *r);
+char *read_file_all(const char *path);
+char *shell_path(void);
+
+#endif /* TEST_COMMON_H */
